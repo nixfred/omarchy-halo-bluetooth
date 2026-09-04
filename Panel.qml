@@ -17,25 +17,6 @@ Panel {
   // permits — needed for the toggleBluetooth method below.
   manageIpc: false
 
-  // ---- Halo animation clock -------------------------------------------
-  // One shared driver for every Canvas in the panel: the sonar rings, the
-  // connected-device halos and the critical-battery throb all read these two
-  // values rather than each running their own animator.
-  //
-  // Gated on root.opened so a closed panel costs nothing — the bar widget
-  // itself never animates, which keeps this off the compositor's hot path when
-  // the popup is not on screen.
-  property real animPhase: 0   // radians, drives sonar ring travel
-  property real pulsePhase: 0  // 0..1, drives breathing/critical throb
-
-  FrameAnimation {
-    running: root.opened
-    onTriggered: {
-      root.animPhase = (root.animPhase + frameTime * 1.85) % (Math.PI * 2)
-      root.pulsePhase = (root.pulsePhase + frameTime * 0.40) % 1.0
-    }
-  }
-
   // Address -> "connecting" | "disconnecting" | "forgetting".
   // The actual Bluetooth sequencing lives in bin/omarchy-bluetooth-device;
   // this map only keeps the panel responsive while BlueZ catches up.
@@ -82,22 +63,24 @@ Panel {
     return "󰂯"
   }
 
-  property int phraseIndex: 0
-  readonly property var activePhrases: [
-    "Untangling wires",
-    "Streaming vikings",
-    "Pairing mysteries",
-    "Herding headsets",
-    "Taming radios",
-    "Summoning speakers",
-    "Wrangling codecs",
-    "Polishing packets"
-  ]
-  readonly property bool rotatingPhrases: adapter && adapter.enabled
+  // Stock rotated eight joke phrases ("Untangling wires", "Streaming vikings")
+  // through here every 2.8s with a fade. It reads as the panel glitching —
+  // text that rewrites itself while you are trying to read the list — and it
+  // never told you anything. This reports actual adapter state instead, and
+  // only changes when the state does.
   readonly property string heroStatusText: {
     if (!adapter) return "No adapter"
-    if (!adapter.enabled) return "Turned Off"
-    return activePhrases[phraseIndex % activePhrases.length]
+    if (!adapter.enabled) return "Turned off"
+
+    // Deliberately NOT reporting discovery here. Appending "· scanning" made
+    // this line flip between two strings every time BlueZ cycled discovery —
+    // the same twitch the joke phrases caused, just quieter — and it overran
+    // the label width and elided. Scanning is the sonar's job: its rings speed
+    // up and brighten while discovering, which is legible without redrawing
+    // any text.
+    var n = connectedDevices.length
+    if (n === 0) return "Nothing connected"
+    return n === 1 ? "1 device connected" : n + " devices connected"
   }
 
   // Single cursor model shared by keyboard and mouse. Sections:
@@ -611,39 +594,6 @@ Panel {
     onTriggered: root.switchPendingAudioOutput()
   }
 
-  Timer {
-    id: phraseTimer
-    interval: 2800
-    running: root.opened && root.rotatingPhrases
-    repeat: true
-    onTriggered: phraseSwap.restart()
-  }
-
-  SequentialAnimation {
-    id: phraseSwap
-    PropertyAnimation {
-      target: heroStatus; property: "opacity"
-      to: 0.0; duration: 180; easing.type: Easing.OutQuad
-    }
-    ScriptAction {
-      script: root.phraseIndex = (root.phraseIndex + 1) % root.activePhrases.length
-    }
-    PropertyAnimation {
-      target: heroStatus; property: "opacity"
-      to: 1.0; duration: 260; easing.type: Easing.InQuad
-    }
-  }
-
-  Connections {
-    target: root
-    function onRotatingPhrasesChanged() {
-      if (!root.rotatingPhrases) {
-        phraseSwap.stop()
-        heroStatus.opacity = 1.0
-      }
-    }
-  }
-
   // Not adapter.enabled: that writes BlueZ's Powered, which nothing persists, so
   // the adapter came back on at the next boot. omarchy-bluetooth-power moves the
   // rfkill soft block instead, which systemd-rfkill restores across reboots.
@@ -723,12 +673,11 @@ Panel {
             id: heroIcon
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            implicitWidth: Style.space(96)
-            implicitHeight: Style.space(52)
+            implicitWidth: Style.space(74)
+            implicitHeight: Style.space(48)
             width: implicitWidth
             height: implicitHeight
 
-            phase: root.animPhase
             scanning: !!root.adapter && root.adapter.discovering
             enabled: !!root.adapter && root.adapter.enabled
             deviceCount: root.connectedDevices.length
@@ -1024,7 +973,6 @@ Panel {
         connected: row.isConnected
         iconName: row.dev ? (row.dev.icon || "") : ""
         deviceName: root.deviceLabel(row.dev)
-        pulse: root.pulsePhase
         accent: Color.accent
         foreground: root.bar.foreground
         fontFamily: root.bar.fontFamily
