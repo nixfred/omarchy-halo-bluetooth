@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "id": "pi.bluetooth",
-  "name": "My Bluetooth",
+  "name": "Halo Bluetooth",
   "version": "1.0.0",
-  "author": "Omarchy",
-  "description": "Bluetooth device list with connect/disconnect",
+  "author": "Fred Nix",
+  "description": "Bluetooth with a live sonar hero, per-device battery halos and type-aware glyphs.",
   "kinds": [
     "bar-widget"
   ],
@@ -12,8 +12,8 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "My Bluetooth",
-    "description": "Bluetooth device list with connect/disconnect",
+    "displayName": "Halo Bluetooth",
+    "description": "Sonar-ring hero, battery arcs on every device icon, and device-type glyphs from BlueZ.",
     "category": "Network",
     "allowMultiple": false
   },

@@ -7,14 +7,34 @@ import Quickshell.Services.Pipewire
 import qs.Ui
 import qs.Commons
 import "Model.js" as Model
+import "Glyphs.js" as Glyphs
 
 Panel {
   id: root
-  moduleName: "omarchy.bluetooth"
-  ipcTarget: "omarchy.bluetooth"
+  moduleName: "pi.bluetooth"
+  ipcTarget: "pi.bluetooth"
   // manageIpc: false so this panel can own the single IpcHandler the target
   // permits — needed for the toggleBluetooth method below.
   manageIpc: false
+
+  // ---- Halo animation clock -------------------------------------------
+  // One shared driver for every Canvas in the panel: the sonar rings, the
+  // connected-device halos and the critical-battery throb all read these two
+  // values rather than each running their own animator.
+  //
+  // Gated on root.opened so a closed panel costs nothing — the bar widget
+  // itself never animates, which keeps this off the compositor's hot path when
+  // the popup is not on screen.
+  property real animPhase: 0   // radians, drives sonar ring travel
+  property real pulsePhase: 0  // 0..1, drives breathing/critical throb
+
+  FrameAnimation {
+    running: root.opened
+    onTriggered: {
+      root.animPhase = (root.animPhase + frameTime * 1.85) % (Math.PI * 2)
+      root.pulsePhase = (root.pulsePhase + frameTime * 0.40) % 1.0
+    }
+  }
 
   // Address -> "connecting" | "disconnecting" | "forgetting".
   // The actual Bluetooth sequencing lives in bin/omarchy-bluetooth-device;
@@ -638,7 +658,7 @@ Panel {
   }
 
   IpcHandler {
-    target: "omarchy.bluetooth"
+    target: "pi.bluetooth"
 
     function open() { root.open() }
     function close() { root.close() }
@@ -696,16 +716,24 @@ Panel {
           implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, powerSwitch.implicitHeight)
 
           // Status only — the switch owns toggling, mouse and keyboard alike.
-          Text {
+          // The stock flat glyph is replaced by a live sonar dish: rings travel
+          // while discovery runs, idle-breathe while merely powered, and the
+          // whole field drains and slashes out when the adapter is off.
+          SonarField {
             id: heroIcon
-            textFormat: Text.PlainText
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            text: root.icon
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.display
-            opacity: root.adapter && root.adapter.enabled ? 1.0 : 0.5
+            implicitWidth: Style.space(96)
+            implicitHeight: Style.space(52)
+            width: implicitWidth
+            height: implicitHeight
+
+            phase: root.animPhase
+            scanning: !!root.adapter && root.adapter.discovering
+            enabled: !!root.adapter && root.adapter.enabled
+            deviceCount: root.connectedDevices.length
+            accent: Color.accent
+            foreground: root.bar.foreground
           }
 
           // Compact on/off switch on the trailing edge of the hero, and the
@@ -914,8 +942,14 @@ Panel {
       if (action === "forgetting") return "Forgetting…"
       if (action === "disconnecting" || devState === 2) return "Disconnecting…"
       if (isConnected) {
-        if (dev.batteryAvailable) return Math.round(dev.battery * 100) + "%"
-        return sectionName === "connected" ? "" : "Connected"
+        if (dev.batteryAvailable) {
+          var pct = Math.round(dev.battery * 100) + "%"
+          // The halo already carries the level; the caption adds the exact
+          // figure and, when the cell is nearly flat, says so in words rather
+          // than relying on the ring's hue alone.
+          return Glyphs.isCritical(dev.battery, true) ? pct + " · BATTERY LOW" : pct
+        }
+        return sectionName === "connected" ? "Connected" : "Connected"
       }
       if (action === "connecting" || devState === 3 || dev.pairing === true) return "Connecting…"
       if (isDiscovered) return ""
@@ -923,6 +957,10 @@ Panel {
     }
 
     readonly property color statusColor: {
+      // A nearly-flat cell overrides the normal foreground so the warning reads
+      // as a warning, matching the hue the halo ring is already showing.
+      if (isConnected && dev && dev.batteryAvailable && Glyphs.isCritical(dev.battery, true))
+        return Qt.hsla(Glyphs.batteryHue(dev.battery), 0.68, 0.62, 1.0)
       if (isConnected) return root.bar.foreground
       if (action !== "" || devState === 3 || dev.pairing === true) return root.bar.foreground
       return Qt.darker(root.bar.foreground, 1.5)
@@ -972,15 +1010,24 @@ Panel {
       anchors.rightMargin: Style.space(10)
       implicitHeight: Math.max(deviceIcon.implicitHeight, info.implicitHeight, forgetBtn.implicitHeight)
 
-      Text {
+      // Type-aware glyph wrapped in a battery arc. Replaces stock's fixed
+      // bluetooth rune plus an "85%" caption: the charge now lives on the icon
+      // as both a sweep and a hue, and the glyph itself tells you what the
+      // device actually is.
+      BatteryHalo {
         id: deviceIcon
-        textFormat: Text.PlainText
-        text: row.isConnected ? "󰂱" : "󰂯"
-        color: row.statusColor
-        font.family: root.bar.fontFamily
-        font.pixelSize: Style.font.heading
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
+
+        level: row.dev && row.dev.batteryAvailable ? row.dev.battery : 0
+        available: !!(row.dev && row.dev.batteryAvailable)
+        connected: row.isConnected
+        iconName: row.dev ? (row.dev.icon || "") : ""
+        deviceName: root.deviceLabel(row.dev)
+        pulse: root.pulsePhase
+        accent: Color.accent
+        foreground: root.bar.foreground
+        fontFamily: root.bar.fontFamily
       }
 
       Column {

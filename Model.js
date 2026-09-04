@@ -91,6 +91,12 @@ function deviceRow(d) {
     address: d.address || "",
     name: d.name || "",
     deviceName: d.deviceName || "",
+    // Freedesktop icon name (e.g. "audio-headphones", "input-mouse"). The only
+    // device-type hint BlueZ exposes through Quickshell — there is no RSSI and
+    // no class integer — so the halo's glyph selection depends on carrying it
+    // through the projection. A plain string, so the primitives-only rule that
+    // keeps delegates from segfaulting on BlueZ churn still holds.
+    icon: d.icon || "",
     connected: !!d.connected,
     state: d.state !== undefined ? d.state : -1,
     batteryAvailable: !!d.batteryAvailable,
