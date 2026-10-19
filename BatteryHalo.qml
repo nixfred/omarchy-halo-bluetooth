@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import "Glyphs.js" as Glyphs
 
 // A device's type glyph wrapped in a battery arc.
@@ -28,8 +29,8 @@ Item {
   property bool connected: false
   property string iconName: ""      // freedesktop icon from BlueZ
   property string deviceName: ""
-  property color accent: Color.accent
-  property color foreground: Color.popups.text
+  property color accent: Commons.Color.accent
+  property color foreground: Commons.Color.popups.text
   property string fontFamily: Style.font.family
 
   readonly property string glyph: Glyphs.glyphFor(iconName, deviceName)

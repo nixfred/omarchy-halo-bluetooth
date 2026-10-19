@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // The panel's hero. A sonar dish that pings outward while the adapter scans,
 // idle-breathes while it is merely on, and collapses to a drained, slashed rune
@@ -18,8 +19,8 @@ Item {
   property bool scanning: false   // adapter.discovering
   property bool enabled: true     // adapter powered
   property int deviceCount: 0     // connected devices, drawn as orbiting pips
-  property color accent: Color.accent
-  property color foreground: Color.popups.text
+  property color accent: Commons.Color.accent
+  property color foreground: Commons.Color.popups.text
 
   // Rings ping fast and bright while scanning, slow and faint when idle.
   readonly property int pingPeriod: scanning ? 1500 : 3200

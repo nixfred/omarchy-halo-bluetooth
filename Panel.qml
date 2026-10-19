@@ -6,6 +6,7 @@ import Quickshell.Bluetooth
 import Quickshell.Services.Pipewire
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 import "Glyphs.js" as Glyphs
 
@@ -107,10 +108,10 @@ Panel {
   readonly property string toggleHint: root.adapter && root.adapter.enabled ? "Turn Bluetooth off" : "Turn Bluetooth on"
 
   readonly property color hoverFill: bar
-    ? Style.hoverFillFor(bar.foreground, Color.accent)
+    ? Style.hoverFillFor(bar.foreground, Commons.Color.accent)
     : "transparent"
   readonly property color selectedFill: bar
-    ? Style.selectedFillFor(bar.foreground, Color.accent)
+    ? Style.selectedFillFor(bar.foreground, Commons.Color.accent)
     : "transparent"
 
   function sectionCount(section) {
@@ -681,7 +682,7 @@ Panel {
             scanning: !!root.adapter && root.adapter.discovering
             enabled: !!root.adapter && root.adapter.enabled
             deviceCount: root.connectedDevices.length
-            accent: Color.accent
+            accent: Commons.Color.accent
             foreground: root.bar.foreground
           }
 
@@ -973,7 +974,7 @@ Panel {
         connected: row.isConnected
         iconName: row.dev ? (row.dev.icon || "") : ""
         deviceName: root.deviceLabel(row.dev)
-        accent: Color.accent
+        accent: Commons.Color.accent
         foreground: root.bar.foreground
         fontFamily: root.bar.fontFamily
       }
