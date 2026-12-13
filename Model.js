@@ -98,6 +98,8 @@ function deviceRow(d) {
     // keeps delegates from segfaulting on BlueZ churn still holds.
     icon: d.icon || "",
     connected: !!d.connected,
+    paired: !!d.paired,
+    bonded: !!d.bonded,
     state: d.state !== undefined ? d.state : -1,
     batteryAvailable: !!d.batteryAvailable,
     battery: d.battery !== undefined ? d.battery : 0,

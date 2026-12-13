@@ -18,10 +18,24 @@ Panel {
   // permits — needed for the toggleBluetooth method below.
   manageIpc: false
 
-  // Address -> "connecting" | "disconnecting" | "forgetting".
-  // The actual Bluetooth sequencing lives in bin/omarchy-bluetooth-device;
-  // this map only keeps the panel responsive while BlueZ catches up.
+  // Address -> "pairing" | "connecting" | "disconnecting" | "forgetting".
+  // The actual Bluetooth sequencing runs via deviceActionProc; this map keeps
+  // the panel responsive while BlueZ catches up and pauses discovery while a
+  // pair or connect is in flight so inquiry scans don't starve the radio.
   property var pendingActions: ({})
+  // Address -> brief failure message surfaced on the device row.
+  property var actionErrors: ({})
+  property var activeAction: null
+  property var actionQueue: []
+
+  readonly property bool hasPendingConnect: {
+    var actions = pendingActions || {}
+    for (var addr in actions) {
+      if (actions[addr] === "pairing" || actions[addr] === "connecting") return true
+    }
+    return false
+  }
+  readonly property bool hasActionErrors: Object.keys(actionErrors || {}).length > 0
 
   readonly property var adapter: Bluetooth.defaultAdapter
 
@@ -107,12 +121,20 @@ Panel {
   readonly property bool headerHasCursor: cursorActive && focusSection === "header"
   readonly property string toggleHint: root.adapter && root.adapter.enabled ? "Turn Bluetooth off" : "Turn Bluetooth on"
 
+  readonly property color barForeground: bar ? bar.foreground : Commons.Color.popups.text
+  readonly property string barFontFamily: bar ? bar.fontFamily : Style.font.family
+
   readonly property color hoverFill: bar
     ? Style.hoverFillFor(bar.foreground, Commons.Color.accent)
     : "transparent"
   readonly property color selectedFill: bar
     ? Style.selectedFillFor(bar.foreground, Commons.Color.accent)
     : "transparent"
+
+  // Keep discovered rows visible while a pair/connect or its error message is
+  // active, even though discovery itself is paused during pairing.
+  readonly property bool showDiscovered: adapter !== null
+    && (adapter.discovering || (opened && (hasPendingConnect || hasActionErrors)))
 
   function sectionCount(section) {
     if (section === "connected") return connectedDevices.length
@@ -124,12 +146,12 @@ Panel {
   function sectionVisible(section) {
     if (section === "connected") return connectedDevices.length > 0
     if (section === "known") return knownDevices.length > 0
-    if (section === "discovered") return adapter && adapter.discovering && discoveredDevices.length > 0
+    if (section === "discovered") return showDiscovered && discoveredDevices.length > 0
     return false
   }
 
   readonly property var visibleSections: {
-    return Model.visibleSections(deviceGroups, adapter && adapter.discovering)
+    return Model.visibleSections(deviceGroups, showDiscovered)
   }
 
   function devicesForSection(section) {
@@ -261,34 +283,106 @@ Panel {
     return Model.pendingAction(pendingActions, address)
   }
 
+  function actionError(address) {
+    return Model.pendingAction(actionErrors, address)
+  }
+
   function setPendingAction(address, action) {
     if (!address) return
     pendingActions = Model.withPendingAction(pendingActions, address, action)
     if (action) pendingTimeout.restart()
   }
 
-  function deviceCommand(action, address) {
-    return ["omarchy-bluetooth-device", action, address]
+  function setActionError(address, message) {
+    if (!address) return
+    actionErrors = Model.withPendingAction(actionErrors, address, message)
+    if (message) errorClearTimer.restart()
+  }
+
+  function formatActionError(action, rawText) {
+    var text = String(rawText || "").replace(/^omarchy-bluetooth:\s*/i, "").trim()
+    var lines = text.split(/\r?\n/).filter(function(l) { return l.trim() !== "" })
+    var line = lines.length > 0 ? lines[lines.length - 1].trim() : ""
+    if (/timed out pairing/i.test(line)) return "Pair timed out · check pairing mode"
+    if (/timed out connecting/i.test(line)) return "Connect timed out"
+    if (/not found|not available/i.test(line)) return "Device out of range"
+    if (line.length > 44) return line.slice(0, 41) + "…"
+    if (line !== "") return line
+    if (action === "pair") return "Pair failed · check pairing mode"
+    if (action === "connect") return "Connect failed"
+    return "Action failed"
+  }
+
+  // Inline POSIX runner: prefers omarchy-bluetooth (which refuses to trust an
+  // unpaired device), retries pair once after 1s for the BlueZ BR/EDR first-
+  // attempt quirk (AirPods, Bose, etc.), and falls back cleanly on older hosts.
+  readonly property string deviceActionScript: [
+    "action=\"$1\"; addr=\"$2\"",
+    "if command -v omarchy-bluetooth >/dev/null 2>&1; then",
+    "  if [ \"$action\" = \"pair\" ]; then",
+    "    if omarchy-bluetooth pair -- \"$addr\"; then exit 0; fi",
+    "    sleep 1",
+    "    exec omarchy-bluetooth pair -- \"$addr\"",
+    "  fi",
+    "  exec omarchy-bluetooth \"$action\" -- \"$addr\"",
+    "fi",
+    "if [ \"$action\" = \"pair\" ]; then",
+    "  omarchy-bluetooth-power on >/dev/null 2>&1 || true",
+    "  if ! timeout 20s bluetoothctl pair \"$addr\"; then",
+    "    sleep 1",
+    "    timeout 20s bluetoothctl pair \"$addr\" || exit 1",
+    "  fi",
+    "  bluetoothctl info \"$addr\" 2>/dev/null | grep -q 'Paired: yes' || { echo 'Pair did not complete' >&2; exit 1; }",
+    "  bluetoothctl trust \"$addr\" >/dev/null 2>&1 || true",
+    "  exec timeout 20s bluetoothctl connect \"$addr\"",
+    "fi",
+    "exec omarchy-bluetooth-device \"$action\" \"$addr\""
+  ].join("\n")
+
+  function startNextDeviceAction() {
+    if (deviceActionProc.running || !actionQueue || actionQueue.length === 0) return
+    var next = actionQueue[0]
+    actionQueue = actionQueue.slice(1)
+    activeAction = next
+    deviceActionProc.command = ["sh", "-c", deviceActionScript, "pi-bluetooth-action", next.action, next.address]
+    deviceActionProc.running = true
   }
 
   function runDeviceAction(device, action, pending) {
     if (!device || !device.address) return
-    setPendingAction(device.address, pending)
-    Quickshell.execDetached(deviceCommand(action, device.address))
+    var addr = device.address
+    setActionError(addr, "")
+    setPendingAction(addr, pending)
+    // Pause BlueZ inquiry scans while pairing or connecting: on single-radio
+    // controllers (e.g. Intel AX211), continuous StartDiscovery contends with
+    // classic BR/EDR pairing and causes silent timeouts.
+    if ((action === "pair" || action === "connect") && adapter && adapter.discovering) {
+      adapter.discovering = false
+    }
+    var queue = actionQueue.filter(function(item) { return item.address !== addr })
+    queue.push({ address: addr, action: action })
+    actionQueue = queue
+    startNextDeviceAction()
   }
 
   function connectDevice(device) {
     if (!device || device.connected) return
-    if (device.paired || device.bonded || device.trusted) runDeviceAction(device, "connect", "connecting")
-    else runDeviceAction(device, "pair", "connecting")
+    // Only skip pairing when BlueZ actually holds a pairing/bond record; a
+    // stray Trusted=yes on an unpaired device must still run pair.
+    if (device.paired || device.bonded) runDeviceAction(device, "connect", "connecting")
+    else runDeviceAction(device, "pair", "pairing")
   }
 
   function disconnectDevice(device) {
     if (!device || !device.address) return
     if (!device.connected) return
+    setActionError(device.address, "")
     setPendingAction(device.address, "disconnecting")
     if (device.disconnect) device.disconnect()
-    Quickshell.execDetached(deviceCommand("disconnect", device.address))
+    var queue = actionQueue.filter(function(item) { return item.address !== device.address })
+    queue.push({ address: device.address, action: "disconnect" })
+    actionQueue = queue
+    startNextDeviceAction()
   }
 
   function forgetDevice(device) {
@@ -312,11 +406,14 @@ Panel {
         }
       }
 
-      var finishedConnecting = action === "connecting" && found && found.connected
+      var finishedConnecting = (action === "connecting" || action === "pairing") && found && found.connected
       if (finishedConnecting
           || (action === "disconnecting" && found && !found.connected)
           || (action === "forgetting" && (!found || (!found.paired && !found.bonded && !found.trusted)))) {
-        if (finishedConnecting) scheduleAudioOutputSwitch(found)
+        if (finishedConnecting) {
+          setActionError(address, "")
+          scheduleAudioOutputSwitch(found)
+        }
         delete next[address]
         changed = true
       }
@@ -506,14 +603,14 @@ Panel {
   implicitHeight: button.implicitHeight
 
   // BlueZ rejects StartDiscovery while the adapter is still powering up, and
-  // discovery can also time out on its own. While the panel is open, keep
-  // nudging it back on so an enabled adapter is always scanning.
+  // discovery can also time out on its own. While the panel is open (and not
+  // actively pairing/connecting), keep nudging discovery back on.
   Timer {
     id: discoveryRetry
     interval: 1000
     repeat: true
     triggeredOnStart: true
-    running: root.opened && root.adapter !== null && root.adapter.enabled && !root.adapter.discovering
+    running: root.opened && !root.hasPendingConnect && root.adapter !== null && root.adapter.enabled && !root.adapter.discovering
     onTriggered: {
       root.owesDiscoveryStop = true
       root.adapter.discovering = true
@@ -581,11 +678,54 @@ Panel {
     if (adapter !== null && adapter.discovering) adapter.discovering = false
   }
 
+  Process {
+    id: deviceActionProc
+    stdout: StdioCollector {
+      id: actionStdout
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: actionStderr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var current = root.activeAction
+      root.activeAction = null
+      if (current && current.address) {
+        if (exitCode === 0) {
+          root.setActionError(current.address, "")
+          root.syncPendingActions()
+          if (current.action === "pair" || current.action === "connect") {
+            for (var i = 0; i < root.devices.length; i++) {
+              if (root.devices[i] && root.devices[i].address === current.address) {
+                root.scheduleAudioOutputSwitch(root.devices[i])
+                break
+              }
+            }
+          }
+          root.setPendingAction(current.address, "")
+        } else {
+          root.setPendingAction(current.address, "")
+          var errText = actionStderr.text || actionStdout.text || ""
+          root.setActionError(current.address, root.formatActionError(current.action, errText))
+        }
+      }
+      root.startNextDeviceAction()
+    }
+  }
+
   Timer {
     id: pendingTimeout
-    interval: 20000
+    interval: 50000
     repeat: false
     onTriggered: root.pendingActions = ({})
+  }
+
+  Timer {
+    id: errorClearTimer
+    interval: 6000
+    repeat: false
+    onTriggered: root.actionErrors = ({})
   }
 
   Timer {
@@ -683,7 +823,7 @@ Panel {
             enabled: !!root.adapter && root.adapter.enabled
             deviceCount: root.connectedDevices.length
             accent: Commons.Color.accent
-            foreground: root.bar.foreground
+            foreground: root.barForeground
           }
 
           // Compact on/off switch on the trailing edge of the hero, and the
@@ -693,7 +833,7 @@ Panel {
             visible: !!root.adapter
             checked: !!root.adapter && root.adapter.enabled
             hasCursor: root.headerHasCursor
-            foreground: root.bar.foreground
+            foreground: root.barForeground
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             onHovered: function(on) { if (on) root.setHeaderCursor() }
@@ -702,7 +842,7 @@ Panel {
             PanelToolTip {
               visible: powerSwitch.containsMouse
               text: root.toggleHint
-              fontFamily: root.bar.fontFamily
+              fontFamily: root.barFontFamily
             }
           }
 
@@ -717,8 +857,8 @@ Panel {
 
             Text {
               text: "Bluetooth"
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
+              color: root.barForeground
+              font.family: root.barFontFamily
               font.pixelSize: Style.font.title
               font.bold: true
               elide: Text.ElideRight
@@ -729,8 +869,8 @@ Panel {
               id: heroStatus
               textFormat: Text.PlainText
               text: root.heroStatusText.toUpperCase()
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
+              color: Qt.darker(root.barForeground, 1.4)
+              font.family: root.barFontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
               font.letterSpacing: 1.2
@@ -743,7 +883,7 @@ Panel {
         // Scrollable device list — capped so a noisy neighborhood doesn't
         // grow the popup past the screen.
         PanelSeparator {
-          foreground: root.bar.foreground
+          foreground: root.barForeground
         }
 
         Column {
@@ -754,8 +894,8 @@ Panel {
 
           PanelSectionHeader {
             text: "CONNECTED"
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+            foreground: root.barForeground
+            fontFamily: root.barFontFamily
           }
 
           Repeater {
@@ -774,7 +914,7 @@ Panel {
 
         PanelSeparator {
           visible: root.connectedDevices.length > 0 && root.scrollRows.length > 0
-          foreground: root.bar.foreground
+          foreground: root.barForeground
         }
 
         // ListView, not a Flickable: it owns the scroll position, so it keeps
@@ -820,15 +960,15 @@ Panel {
               PanelSeparator {
                 visible: index > 0 && sectionTitle !== ""
                 height: visible ? implicitHeight : 0
-                foreground: root.bar.foreground
+                foreground: root.barForeground
               }
 
               PanelSectionHeader {
                 visible: sectionTitle !== ""
                 height: visible ? implicitHeight : 0
                 text: sectionTitle
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
+                foreground: root.barForeground
+                fontFamily: root.barFontFamily
               }
 
               DeviceRow {
@@ -848,8 +988,8 @@ Panel {
           text: !root.adapter ? "No Bluetooth adapter"
               : !root.adapter.enabled ? "Turn Bluetooth on to scan"
               : "Scanning for devices…"
-          color: Qt.darker(root.bar.foreground, 1.5)
-          font.family: root.bar.fontFamily
+          color: Qt.darker(root.barForeground, 1.5)
+          font.family: root.barFontFamily
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.WordWrap
           width: parent.width
@@ -870,10 +1010,11 @@ Panel {
     readonly property bool isConnected: dev && dev.connected
     readonly property int devState: dev && dev.state !== undefined ? dev.state : -1
     readonly property string action: root.pendingAction(dev ? dev.address : "")
+    readonly property string errorText: root.actionError(dev ? dev.address : "")
     readonly property string actionTooltip: {
       if (!dev) return ""
       if (isConnected) return "Disconnect"
-      if (isDiscovered) return "Pair"
+      if (isDiscovered || (!dev.paired && !dev.bonded)) return "Pair"
       return "Connect"
     }
 
@@ -883,7 +1024,7 @@ Panel {
 
     hasCursor: rowSelected && !root.actionFocused
     current: isConnected
-    foreground: root.bar.foreground
+    foreground: root.barForeground
     fill: root.hoverFill
     currentFill: root.selectedFill
 
@@ -899,10 +1040,11 @@ Panel {
           // than relying on the ring's hue alone.
           return Glyphs.isCritical(dev.battery, true) ? pct + " · BATTERY LOW" : pct
         }
-        return sectionName === "connected" ? "Connected" : "Connected"
+        return "Connected"
       }
-      if (action === "connecting" || devState === 3 || dev.pairing === true) return "Connecting…"
-      if (isDiscovered) return ""
+      if (action === "pairing" || dev.pairing === true) return "Pairing…"
+      if (action === "connecting" || devState === 3) return "Connecting…"
+      if (errorText !== "") return errorText
       return ""
     }
 
@@ -911,9 +1053,10 @@ Panel {
       // as a warning, matching the hue the halo ring is already showing.
       if (isConnected && dev && dev.batteryAvailable && Glyphs.isCritical(dev.battery, true))
         return Qt.hsla(Glyphs.batteryHue(dev.battery), 0.68, 0.62, 1.0)
-      if (isConnected) return root.bar.foreground
-      if (action !== "" || devState === 3 || dev.pairing === true) return root.bar.foreground
-      return Qt.darker(root.bar.foreground, 1.5)
+      if (isConnected) return root.barForeground
+      if (action !== "" || devState === 3 || dev.pairing === true) return root.barForeground
+      if (errorText !== "") return Qt.hsla(0.06, 0.72, 0.64, 1.0)
+      return Qt.darker(root.barForeground, 1.5)
     }
 
     implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
@@ -948,7 +1091,7 @@ Panel {
     PanelToolTip {
       visible: row.actionTooltip !== "" && rowMouse.containsMouse && !root.actionFocused
       text: row.actionTooltip
-      fontFamily: root.bar.fontFamily
+      fontFamily: root.barFontFamily
     }
 
     Item {
@@ -975,8 +1118,8 @@ Panel {
         iconName: row.dev ? (row.dev.icon || "") : ""
         deviceName: root.deviceLabel(row.dev)
         accent: Commons.Color.accent
-        foreground: root.bar.foreground
-        fontFamily: root.bar.fontFamily
+        foreground: root.barForeground
+        fontFamily: root.barFontFamily
       }
 
       Column {
@@ -991,8 +1134,8 @@ Panel {
         Text {
           textFormat: Text.PlainText
           text: root.deviceLabel(row.dev) || "Device"
-          color: root.bar.foreground
-          font.family: root.bar.fontFamily
+          color: root.barForeground
+          font.family: root.barFontFamily
           font.pixelSize: Style.font.body
           elide: Text.ElideRight
           width: parent.width
@@ -1002,7 +1145,7 @@ Panel {
           visible: row.statusText !== ""
           text: row.statusText
           color: row.statusColor
-          font.family: root.bar.fontFamily
+          font.family: root.barFontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
           width: parent.width
@@ -1016,9 +1159,9 @@ Panel {
         visible: row.showForgetButton
         iconText: "󰅙"
         tooltipText: "Forget"
-        foreground: root.bar.foreground
-        hoverColor: root.bar.foreground
-        fontFamily: root.bar.fontFamily
+        foreground: root.barForeground
+        hoverColor: root.barForeground
+        fontFamily: root.barFontFamily
         hasCursor: row.rowSelected && root.actionFocused
         onHovered: function(isHovered) {
           if (!isHovered) {
